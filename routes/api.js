@@ -2,6 +2,7 @@ const express = require('express')
 const router = express.Router()
 const path = require('path')
 const fs = require('fs')
+const crypto = require('crypto')
 const db = require('../config/db')
 
 const DATA_DIR = path.join(__dirname, '..', 'data')
@@ -34,7 +35,8 @@ function writeJsonFile(filePath, data) {
 // Table name normalization map to guarantee all queries match lowercase database tables on Linux/Railway
 const KNOWN_TABLES = [
   'clientmaster', 'casemaster', 'casenext', 'billing', 'payment',
-  'expenseheadmaster', 'expense', 'waitinglist', 'announcements', 'clientinformation'
+  'expenseheadmaster', 'expense', 'waitinglist', 'announcements', 'clientinformation',
+  'advocate_settings'
 ]
 const TABLE_REGEX = new RegExp(`\\b(${KNOWN_TABLES.join('|')})\\b`, 'gi')
 
@@ -952,23 +954,35 @@ const recallTimestamps = new Map()
 
 router.get('/waiting-list', async (req, res) => {
   try {
-    const rows = await query('SELECT * FROM waitinglist ORDER BY ID ASC')
-    const list = rows.map((r) => ({
-      id: String(r.ID),
-      name: r.Name || '',
-      clientName: r.Name || '',
-      status: r.Status === 1 ? 'In Consultation' : r.Status === 2 ? 'Completed' : 'Waiting',
-      statusCode: r.Status,
-      address: r.Address || '',
-      phoneNo: r.PhoneNo || '',
-      mobile: r.PhoneNo || '',
-      timeSlot: r.TimeSlot || '',
-      consultancyType: r.ConsultancyType || 'Conference',
-      date: r.QueueDate || '',
-      queueDate: r.QueueDate || '',
-      recalledAt: recallTimestamps.get(String(r.ID)) || null,
-      createdAt: r.created_at,
-    }))
+    const { date } = req.query
+    let rows
+    if (date && /^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
+      rows = await query('SELECT * FROM waitinglist WHERE QueueDate = ? ORDER BY ID ASC', [String(date).trim()])
+    } else {
+      rows = await query('SELECT * FROM waitinglist ORDER BY ID ASC')
+    }
+    const list = rows.map((r) => {
+      const fallbackDate = r.created_at ? String(r.created_at).split(' ')[0].split('T')[0] : ''
+      const dateVal = r.QueueDate || fallbackDate
+      return {
+        id: String(r.ID),
+        name: r.Name || '',
+        clientName: r.Name || '',
+        status: r.Status === 1 ? 'In Consultation' : r.Status === 2 ? 'Completed' : 'Waiting',
+        statusCode: r.Status,
+        address: r.Address || '',
+        purpose: r.Address || '',
+        phone: r.PhoneNo || '',
+        phoneNo: r.PhoneNo || '',
+        mobile: r.PhoneNo || '',
+        timeSlot: r.TimeSlot || '',
+        consultancyType: r.ConsultancyType || 'Conference',
+        date: dateVal,
+        queueDate: dateVal,
+        recalledAt: recallTimestamps.get(String(r.ID)) || null,
+        createdAt: r.created_at,
+      }
+    })
     res.json(list)
   } catch (err) {
     console.error('Error fetching waiting list:', err)
@@ -1834,6 +1848,148 @@ router.get('/overview', async (req, res) => {
   } catch (err) {
     console.error('Overview Error:', err)
     res.status(500).json({ error: 'Failed to fetch practice overview metrics' })
+  }
+})
+
+// =====================================================================
+// 11. ADVOCATE PROFILE & PASSWORD SETTINGS APIS (MySQL advocate_settings)
+// =====================================================================
+const DEFAULT_ADVOCATE_PROFILE = {
+  name: 'ANUPAM MAITY (ADVOCATE)',
+  chamber: 'Contai Court Chambers & Ramnagar Office',
+  address: 'Talgachhari, PS-Ramnagar, Medinipur East, PIN-721441',
+  phone: '9832104512',
+  username: 'admin',
+}
+
+function hashPassword(plain) {
+  return crypto.createHash('sha256').update(String(plain || '')).digest('hex')
+}
+
+async function ensureAdvocateSettings() {
+  await query(`
+    CREATE TABLE IF NOT EXISTS advocate_settings (
+      ID INT PRIMARY KEY,
+      Name VARCHAR(255) NOT NULL,
+      Chamber VARCHAR(255) NOT NULL,
+      Address TEXT NOT NULL,
+      Phone VARCHAR(64) NOT NULL,
+      Username VARCHAR(100) NOT NULL,
+      PasswordHash VARCHAR(255) NOT NULL,
+      UpdatedAt TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP
+    )
+  `)
+  const rows = await query('SELECT * FROM advocate_settings WHERE ID = 1')
+  if (!rows || rows.length === 0) {
+    await query(
+      'INSERT INTO advocate_settings (ID, Name, Chamber, Address, Phone, Username, PasswordHash) VALUES (1, ?, ?, ?, ?, ?, ?)',
+      [
+        DEFAULT_ADVOCATE_PROFILE.name,
+        DEFAULT_ADVOCATE_PROFILE.chamber,
+        DEFAULT_ADVOCATE_PROFILE.address,
+        DEFAULT_ADVOCATE_PROFILE.phone,
+        DEFAULT_ADVOCATE_PROFILE.username,
+        hashPassword('admin123'),
+      ]
+    )
+    return {
+      ...DEFAULT_ADVOCATE_PROFILE,
+      passwordHash: hashPassword('admin123'),
+    }
+  }
+  const r = rows[0]
+  return {
+    name: r.Name || DEFAULT_ADVOCATE_PROFILE.name,
+    chamber: r.Chamber || DEFAULT_ADVOCATE_PROFILE.chamber,
+    address: r.Address || DEFAULT_ADVOCATE_PROFILE.address,
+    phone: r.Phone || DEFAULT_ADVOCATE_PROFILE.phone,
+    username: r.Username || DEFAULT_ADVOCATE_PROFILE.username,
+    passwordHash: r.PasswordHash || hashPassword('admin123'),
+  }
+}
+
+router.get('/advocate-profile', async (req, res) => {
+  try {
+    const profile = await ensureAdvocateSettings()
+    res.json({
+      name: profile.name,
+      chamber: profile.chamber,
+      address: profile.address,
+      phone: profile.phone,
+      username: profile.username,
+    })
+  } catch (err) {
+    console.error('Error fetching advocate profile:', err)
+    res.status(500).json({ error: 'Failed to fetch advocate profile' })
+  }
+})
+
+router.put('/advocate-profile', async (req, res) => {
+  try {
+    const current = await ensureAdvocateSettings()
+    const name = String(req.body?.name ?? current.name).trim()
+    const chamber = String(req.body?.chamber ?? current.chamber).trim()
+    const address = String(req.body?.address ?? current.address).trim()
+    const phone = String(req.body?.phone ?? current.phone).trim()
+
+    if (!name || !address || !phone) {
+      return res.status(400).json({ error: 'Name, office address, and contact number are required' })
+    }
+
+    await query(
+      'UPDATE advocate_settings SET Name = ?, Chamber = ?, Address = ?, Phone = ? WHERE ID = 1',
+      [name, chamber, address, phone]
+    )
+    res.json({
+      ok: true,
+      profile: { name, chamber, address, phone, username: current.username },
+    })
+  } catch (err) {
+    console.error('Error updating advocate profile:', err)
+    res.status(500).json({ error: 'Failed to update advocate profile' })
+  }
+})
+
+router.put('/advocate-password', async (req, res) => {
+  try {
+    const current = await ensureAdvocateSettings()
+    const { currentPassword, newPassword } = req.body || {}
+    if (!currentPassword || !newPassword) {
+      return res.status(400).json({ error: 'Current password and new password are required' })
+    }
+    if (String(newPassword).length < 4) {
+      return res.status(400).json({ error: 'New password must be at least 4 characters' })
+    }
+    if (hashPassword(currentPassword) !== current.passwordHash) {
+      return res.status(401).json({ error: 'Current password is incorrect' })
+    }
+    await query('UPDATE advocate_settings SET PasswordHash = ? WHERE ID = 1', [
+      hashPassword(newPassword),
+    ])
+    res.json({ ok: true, message: 'Password updated successfully' })
+  } catch (err) {
+    console.error('Error updating advocate password:', err)
+    res.status(500).json({ error: 'Failed to update password' })
+  }
+})
+
+router.post('/auth/login', async (req, res) => {
+  try {
+    const profile = await ensureAdvocateSettings()
+    const { username, password } = req.body || {}
+    if (
+      String(username || '').trim() === profile.username &&
+      hashPassword(password || '') === profile.passwordHash
+    ) {
+      return res.json({
+        ok: true,
+        user: { username: profile.username, name: profile.name },
+      })
+    }
+    return res.status(401).json({ ok: false, message: 'Invalid username or password' })
+  } catch (err) {
+    console.error('Auth login error:', err)
+    res.status(500).json({ ok: false, message: 'Authentication error' })
   }
 })
 

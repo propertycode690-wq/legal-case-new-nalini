@@ -2,6 +2,7 @@ const express = require('express')
 const cors = require('cors')
 const path = require('path')
 const fs = require('fs')
+const zlib = require('zlib')
 require('dotenv').config()
 
 let db
@@ -16,10 +17,31 @@ app.set('etag', false)
 const PORT = process.env.PORT || 5000
 
 // Disable caching on all API routes so live polling never receives stale 304 responses
+// Also gzip large JSON payloads (> 2 KB) when supported by client to reduce transfer lag
 app.use('/api', (req, res, next) => {
   res.set('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate')
   res.set('Pragma', 'no-cache')
   res.set('Expires', '0')
+
+  const acceptEncoding = String(req.headers['accept-encoding'] || '')
+  if (!acceptEncoding.includes('gzip')) return next()
+
+  const origJson = res.json.bind(res)
+  res.json = (body) => {
+    const jsonStr = JSON.stringify(body)
+    if (!jsonStr || jsonStr.length < 2048) {
+      return origJson(body)
+    }
+    zlib.gzip(jsonStr, (err, compressed) => {
+      if (err || res.headersSent) {
+        return origJson(body)
+      }
+      res.set('Content-Encoding', 'gzip')
+      res.set('Content-Type', 'application/json; charset=utf-8')
+      res.set('Vary', 'Accept-Encoding')
+      res.send(compressed)
+    })
+  }
   next()
 })
 
