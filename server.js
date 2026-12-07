@@ -153,6 +153,47 @@ app.use((err, req, res, next) => {
   })
 })
 
+async function syncNewTablesToSchemaFile(database) {
+  try {
+    const schemaPath = path.join(__dirname, '..', 'db', 'schema.sql')
+    if (!fs.existsSync(schemaPath)) return
+
+    let schemaContent = fs.readFileSync(schemaPath, 'utf8')
+    const [tables] = await database.query('SHOW TABLES')
+    if (!Array.isArray(tables) || tables.length === 0) return
+
+    const key = Object.keys(tables[0])[0]
+    const additions = []
+
+    for (const row of tables) {
+      const tableName = String(row[key] || '').trim()
+      if (!tableName) continue
+      const escaped = tableName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const existsRegex = new RegExp(`CREATE\\s+TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?\`?${escaped}\`?\\s*\\(`, 'i')
+      if (existsRegex.test(schemaContent)) continue
+
+      const [createRows] = await database.query(`SHOW CREATE TABLE \`${tableName}\``)
+      const createSql = createRows && createRows[0] && (createRows[0]['Create Table'] || createRows[0]['CREATE TABLE'])
+      if (createSql) {
+        const safeSql = String(createSql).replace(/^CREATE TABLE\s+/i, 'CREATE TABLE IF NOT EXISTS ')
+        additions.push(
+          `\n-- ---------------------------------------------------------------------\n` +
+          `-- Auto-Synced Table: ${tableName}\n` +
+          `-- ---------------------------------------------------------------------\n` +
+          `${safeSql};\n`
+        )
+      }
+    }
+
+    if (additions.length > 0) {
+      fs.appendFileSync(schemaPath, additions.join(''), 'utf8')
+      console.log(`Auto-synced ${additions.length} new table(s) to db/schema.sql`)
+    }
+  } catch (err) {
+    console.warn('Schema auto-sync skipped:', err.message)
+  }
+}
+
 if (require.main === module) {
   app.listen(PORT, async () => {
     console.log(`LegalCase Backend Server running on port ${PORT}`)
@@ -163,6 +204,7 @@ if (require.main === module) {
         const currentDb = dbInfo && dbInfo[0] ? dbInfo[0].currentDb : (process.env.DB_NAME || 'railway')
         const connHost = process.env.MYSQL_URL ? 'Live Railway (reseau.proxy.rlwy.net)' : `${process.env.DB_HOST || 'localhost'}:${process.env.DB_PORT || 3306}`
         console.log(`MySQL Database '${currentDb}' connected successfully via ${connHost}`)
+        await syncNewTablesToSchemaFile(db)
       }
     } catch (err) {
       console.error('MySQL Database connection error:', err.message)

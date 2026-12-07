@@ -36,7 +36,7 @@ function writeJsonFile(filePath, data) {
 const KNOWN_TABLES = [
   'clientmaster', 'casemaster', 'casenext', 'billing', 'payment',
   'expenseheadmaster', 'expense', 'waitinglist', 'announcements', 'clientinformation',
-  'advocate_settings'
+  'advocate_settings', 'client_extra_contacts'
 ]
 const TABLE_REGEX = new RegExp(`\\b(${KNOWN_TABLES.join('|')})\\b`, 'gi')
 
@@ -52,22 +52,58 @@ async function query(sql, params = []) {
 // =====================================================================
 // 1. CLIENT MASTER APIS
 // =====================================================================
+let clientExtraReady = false
+async function ensureClientExtraTable() {
+  if (clientExtraReady) return
+  await query(`
+    CREATE TABLE IF NOT EXISTS client_extra_contacts (
+      ClientId INT PRIMARY KEY,
+      OtherPhonesJson TEXT,
+      OtherRefsJson TEXT
+    )
+  `)
+  clientExtraReady = true
+}
+
+function parseJsonArr(raw) {
+  if (!raw) return []
+  try {
+    const arr = JSON.parse(raw)
+    return Array.isArray(arr) ? arr : []
+  } catch {
+    return []
+  }
+}
+
 router.get('/clients', async (req, res) => {
   try {
-    const rows = await query('SELECT * FROM clientmaster ORDER BY ID DESC')
-    const clients = rows.map((r) => ({
-      id: String(r.ID),
-      name: r.ClientName || '',
-      relation: r.So || '',
-      address: r.Address || '',
-      phone: r.PhoneNo || '',
-      extraPhone: '',
-      referenceName: r.RefName || '',
-      referencePhone: r.RefPhNo || '',
-      fees: Number(r.ConFees || 0),
-      date: r.ClientDate || '',
-      createdAt: r.created_at,
-    }))
+    await ensureClientExtraTable()
+    const rows = await query(`
+      SELECT c.*, ex.OtherPhonesJson, ex.OtherRefsJson
+      FROM clientmaster c
+      LEFT JOIN client_extra_contacts ex ON ex.ClientId = c.ID
+      ORDER BY c.ID DESC
+    `)
+    const clients = rows.map((r) => {
+      const otherPhones = parseJsonArr(r.OtherPhonesJson)
+      const otherReferences = parseJsonArr(r.OtherRefsJson)
+      const firstOtherPhone = otherPhones.find((p) => p && p.phone)?.phone || ''
+      return {
+        id: String(r.ID),
+        name: r.ClientName || '',
+        relation: r.So || '',
+        address: r.Address || '',
+        phone: r.PhoneNo || '',
+        extraPhone: firstOtherPhone,
+        otherPhones,
+        referenceName: r.RefName || '',
+        referencePhone: r.RefPhNo || '',
+        otherReferences,
+        fees: Number(r.ConFees || 0),
+        date: r.ClientDate || '',
+        createdAt: r.created_at,
+      }
+    })
     res.json(clients)
   } catch (err) {
     console.error('Error fetching clients:', err)
@@ -77,7 +113,8 @@ router.get('/clients', async (req, res) => {
 
 router.post('/clients', async (req, res) => {
   try {
-    const { name, relation, address, phone, referenceName, referencePhone, fees, date } = req.body
+    await ensureClientExtraTable()
+    const { name, relation, address, phone, referenceName, referencePhone, fees, date, otherPhones, otherReferences } = req.body
     const [maxRow] = await query('SELECT COALESCE(MAX(ID), 0) + 1 AS nextId FROM clientmaster')
     const nextId = maxRow ? maxRow.nextId : 1
 
@@ -85,14 +122,27 @@ router.post('/clients', async (req, res) => {
       'INSERT INTO clientmaster (ID, ClientName, So, Address, PhoneNo, RefName, RefPhNo, ConFees, ClientDate) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [nextId, name || '', relation || '', address || '', phone || '', referenceName || '', referencePhone || '', Number(fees || 0), date || '']
     )
+
+    const cleanPhones = Array.isArray(otherPhones) ? otherPhones.filter((p) => p && (p.name || p.phone)) : []
+    const cleanRefs = Array.isArray(otherReferences) ? otherReferences.filter((r) => r && (r.name || r.phone)) : []
+    if (cleanPhones.length > 0 || cleanRefs.length > 0) {
+      await query(
+        'INSERT INTO client_extra_contacts (ClientId, OtherPhonesJson, OtherRefsJson) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE OtherPhonesJson = VALUES(OtherPhonesJson), OtherRefsJson = VALUES(OtherRefsJson)',
+        [nextId, JSON.stringify(cleanPhones), JSON.stringify(cleanRefs)]
+      )
+    }
+
     const newClient = {
       id: String(nextId),
       name: name || '',
       relation: relation || '',
       address: address || '',
       phone: phone || '',
+      extraPhone: cleanPhones.find((p) => p.phone)?.phone || '',
+      otherPhones: cleanPhones,
       referenceName: referenceName || '',
       referencePhone: referencePhone || '',
+      otherReferences: cleanRefs,
       fees: Number(fees || 0),
       date: date || '',
     }
@@ -105,16 +155,38 @@ router.post('/clients', async (req, res) => {
 
 router.put('/clients/:id', async (req, res) => {
   try {
+    await ensureClientExtraTable()
     const numericId = parseInt(String(req.params.id).replace(/\D/g, ''), 10)
     if (!numericId) {
       return res.status(400).json({ error: 'Invalid client ID' })
     }
-    const { name, relation, address, phone, referenceName, referencePhone, fees, date } = req.body
+    const { name, relation, address, phone, referenceName, referencePhone, fees, date, otherPhones, otherReferences } = req.body
     await query(
       'UPDATE clientmaster SET ClientName = ?, So = ?, Address = ?, PhoneNo = ?, RefName = ?, RefPhNo = ?, ConFees = ?, ClientDate = ? WHERE ID = ?',
       [name || '', relation || '', address || '', phone || '', referenceName || '', referencePhone || '', Number(fees || 0), date || '', numericId]
     )
-    res.json({ id: String(numericId), name, relation, address, phone, referenceName, referencePhone, fees: Number(fees || 0), date })
+
+    const cleanPhones = Array.isArray(otherPhones) ? otherPhones.filter((p) => p && (p.name || p.phone)) : []
+    const cleanRefs = Array.isArray(otherReferences) ? otherReferences.filter((r) => r && (r.name || r.phone)) : []
+    await query(
+      'INSERT INTO client_extra_contacts (ClientId, OtherPhonesJson, OtherRefsJson) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE OtherPhonesJson = VALUES(OtherPhonesJson), OtherRefsJson = VALUES(OtherRefsJson)',
+      [numericId, JSON.stringify(cleanPhones), JSON.stringify(cleanRefs)]
+    )
+
+    res.json({
+      id: String(numericId),
+      name,
+      relation,
+      address,
+      phone,
+      extraPhone: cleanPhones.find((p) => p.phone)?.phone || '',
+      otherPhones: cleanPhones,
+      referenceName,
+      referencePhone,
+      otherReferences: cleanRefs,
+      fees: Number(fees || 0),
+      date,
+    })
   } catch (err) {
     console.error('Error updating client:', err)
     res.status(500).json({ error: 'Failed to update client' })
@@ -123,10 +195,12 @@ router.put('/clients/:id', async (req, res) => {
 
 router.delete('/clients/:id', async (req, res) => {
   try {
+    await ensureClientExtraTable()
     const numericId = parseInt(String(req.params.id).replace(/\D/g, ''), 10)
     if (!numericId) {
       return res.status(400).json({ error: 'Invalid client ID' })
     }
+    await query('DELETE FROM client_extra_contacts WHERE ClientId = ?', [numericId])
     await query('DELETE FROM clientmaster WHERE ID = ?', [numericId])
     res.json({ success: true, id: String(numericId) })
   } catch (err) {
@@ -1596,8 +1670,14 @@ router.delete('/documents/:id', async (req, res) => {
 // =====================================================================
 router.get('/sync', async (req, res) => {
   try {
+    await ensureClientExtraTable()
     const [clientsRaw, casesRaw, remindersRaw, billsRaw, paymentsRaw, headsRaw, expensesRaw, waitingRaw, announcementsRaw] = await Promise.all([
-      query('SELECT * FROM clientmaster ORDER BY ID DESC'),
+      query(`
+        SELECT c.*, ex.OtherPhonesJson, ex.OtherRefsJson
+        FROM clientmaster c
+        LEFT JOIN client_extra_contacts ex ON ex.ClientId = c.ID
+        ORDER BY c.ID DESC
+      `),
       query(`
         SELECT c.*, cl.ClientName, cl.PhoneNo as ClientPhone,
           (SELECT NextDate FROM casenext cn WHERE cn.CaseId = c.ID ORDER BY cn.ID DESC LIMIT 1) as NextDate,
@@ -1629,19 +1709,26 @@ router.get('/sync', async (req, res) => {
       query('SELECT * FROM announcements WHERE IsActive = 1 ORDER BY Priority DESC, ID DESC')
     ])
 
-    const clients = clientsRaw.map((r) => ({
-      id: String(r.ID),
-      name: r.ClientName || '',
-      relation: r.So || '',
-      address: r.Address || '',
-      phone: r.PhoneNo || '',
-      extraPhone: '',
-      referenceName: r.RefName || '',
-      referencePhone: r.RefPhNo || '',
-      fees: Number(r.ConFees || 0),
-      date: r.ClientDate || '',
-      createdAt: r.created_at,
-    }))
+    const clients = clientsRaw.map((r) => {
+      const otherPhones = parseJsonArr(r.OtherPhonesJson)
+      const otherReferences = parseJsonArr(r.OtherRefsJson)
+      const firstOtherPhone = otherPhones.find((p) => p && p.phone)?.phone || ''
+      return {
+        id: String(r.ID),
+        name: r.ClientName || '',
+        relation: r.So || '',
+        address: r.Address || '',
+        phone: r.PhoneNo || '',
+        extraPhone: firstOtherPhone,
+        otherPhones,
+        referenceName: r.RefName || '',
+        referencePhone: r.RefPhNo || '',
+        otherReferences,
+        fees: Number(r.ConFees || 0),
+        date: r.ClientDate || '',
+        createdAt: r.created_at,
+      }
+    })
 
     const cases = casesRaw.map((r) => ({
       id: String(r.ID),
