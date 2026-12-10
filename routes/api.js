@@ -78,6 +78,7 @@ function parseJsonArr(raw) {
 router.get('/clients', async (req, res) => {
   try {
     await ensureClientExtraTable()
+    await ensureWaitingListFeeColumn()
     const rows = await query(`
       SELECT c.*, ex.OtherPhonesJson, ex.OtherRefsJson
       FROM clientmaster c
@@ -114,6 +115,7 @@ router.get('/clients', async (req, res) => {
 router.post('/clients', async (req, res) => {
   try {
     await ensureClientExtraTable()
+    await ensureWaitingListFeeColumn()
     const { name, relation, address, phone, referenceName, referencePhone, fees, date, otherPhones, otherReferences } = req.body
     const [maxRow] = await query('SELECT COALESCE(MAX(ID), 0) + 1 AS nextId FROM clientmaster')
     const nextId = maxRow ? maxRow.nextId : 1
@@ -156,6 +158,7 @@ router.post('/clients', async (req, res) => {
 router.put('/clients/:id', async (req, res) => {
   try {
     await ensureClientExtraTable()
+    await ensureWaitingListFeeColumn()
     const numericId = parseInt(String(req.params.id).replace(/\D/g, ''), 10)
     if (!numericId) {
       return res.status(400).json({ error: 'Invalid client ID' })
@@ -196,6 +199,7 @@ router.put('/clients/:id', async (req, res) => {
 router.delete('/clients/:id', async (req, res) => {
   try {
     await ensureClientExtraTable()
+    await ensureWaitingListFeeColumn()
     const numericId = parseInt(String(req.params.id).replace(/\D/g, ''), 10)
     if (!numericId) {
       return res.status(400).json({ error: 'Invalid client ID' })
@@ -476,13 +480,23 @@ router.get('/reminders', async (req, res) => {
 
 router.post('/reminders', async (req, res) => {
   try {
-    const { caseId, nextDate, hearingDate, date, stage, courtName, ppName, otherAc, notes, reasons, clientName, phone } = req.body
+    const { caseId, caseNo, nextDate, hearingDate, date, stage, courtName, courtNo, ppName, otherAc, notes, reasons, clientName, phone } = req.body
     const dateVal = nextDate || hearingDate || date || ''
     const stageVal = req.body.for || stage || reasons || ''
+    const courtVal = courtName || courtNo || ''
     const notesVal = otherAc || notes || ''
     let parsedCaseId = caseId ? parseInt(String(caseId).replace(/\D/g, ''), 10) || null : null
 
-    // If caseId is not directly passed but clientName is passed, try to link with client's active case
+    // Try matching case by caseNo first if caseId is not directly passed
+    if (!parsedCaseId && caseNo && String(caseNo).trim()) {
+      const [byCaseNo] = await query(
+        'SELECT ID FROM casemaster WHERE CaseNo LIKE ? LIMIT 1',
+        [`%${String(caseNo).trim()}%`]
+      )
+      if (byCaseNo) parsedCaseId = byCaseNo.ID
+    }
+
+    // Fallback: match with client's active case by clientName
     if (!parsedCaseId && clientName) {
       const [matchedCase] = await query(
         `SELECT c.ID FROM casemaster c 
@@ -495,12 +509,13 @@ router.post('/reminders', async (req, res) => {
 
     const result = await query(
       `INSERT INTO casenext (CaseId, NextDate, \`For\`, CourtName, PPName, OtherAc) VALUES (?, ?, ?, ?, ?, ?)`,
-      [parsedCaseId, dateVal, stageVal, courtName || '', ppName || '', notesVal]
+      [parsedCaseId, dateVal, stageVal, courtVal, ppName || '', notesVal]
     )
 
     res.status(201).json({
       id: String(result.insertId),
       caseId: parsedCaseId ? String(parsedCaseId) : '',
+      caseNo: caseNo || '',
       clientName: clientName || '',
       phone: phone || '',
       nextDate: dateVal,
@@ -509,7 +524,8 @@ router.post('/reminders', async (req, res) => {
       for: stageVal,
       stage: stageVal,
       reasons: stageVal,
-      courtName: courtName || '',
+      courtName: courtVal,
+      courtNo: courtVal,
       ppName: ppName || '',
       otherAc: notesVal,
       notes: notesVal,
@@ -531,7 +547,7 @@ router.put('/reminders/:id', async (req, res) => {
 
     const dateVal = req.body.nextDate !== undefined ? req.body.nextDate : (req.body.hearingDate !== undefined ? req.body.hearingDate : (req.body.date !== undefined ? req.body.date : existing.NextDate))
     const stageVal = req.body.for !== undefined ? req.body.for : (req.body.stage !== undefined ? req.body.stage : (req.body.reasons !== undefined ? req.body.reasons : existing.For))
-    const courtVal = req.body.courtName !== undefined ? req.body.courtName : existing.CourtName
+    const courtVal = req.body.courtName !== undefined ? req.body.courtName : (req.body.courtNo !== undefined ? req.body.courtNo : existing.CourtName)
     const ppVal = req.body.ppName !== undefined ? req.body.ppName : existing.PPName
     const notesVal = req.body.otherAc !== undefined ? req.body.otherAc : (req.body.notes !== undefined ? req.body.notes : existing.OtherAc)
 
@@ -543,6 +559,7 @@ router.put('/reminders/:id', async (req, res) => {
     res.json({
       id: String(id),
       caseId: existing.CaseId ? String(existing.CaseId) : '',
+      caseNo: req.body.caseNo || '',
       clientName: req.body.clientName || '',
       phone: req.body.phone || '',
       nextDate: dateVal,
@@ -552,6 +569,7 @@ router.put('/reminders/:id', async (req, res) => {
       stage: stageVal,
       reasons: stageVal,
       courtName: courtVal,
+      courtNo: courtVal,
       ppName: ppVal,
       otherAc: notesVal,
       notes: notesVal,
@@ -1025,9 +1043,24 @@ router.delete('/expenses/:id', async (req, res) => {
 // =====================================================================
 // In-memory recall timestamp map for cross-device TV Display recall sync
 const recallTimestamps = new Map()
+let waitingListFeeColumnEnsured = false
+
+async function ensureWaitingListFeeColumn() {
+  if (waitingListFeeColumnEnsured) return
+  try {
+    await query('ALTER TABLE waitinglist ADD COLUMN ConsultancyFee DECIMAL(10,2) DEFAULT 0')
+  } catch (err) {
+    // Ignore ER_DUP_FIELDNAME when column already exists
+    if (!String(err.message || '').includes('Duplicate column')) {
+      console.warn('waitinglist ConsultancyFee check:', err.message)
+    }
+  }
+  waitingListFeeColumnEnsured = true
+}
 
 router.get('/waiting-list', async (req, res) => {
   try {
+    await ensureWaitingListFeeColumn()
     const { date } = req.query
     let rows
     if (date && /^\d{4}-\d{2}-\d{2}$/.test(String(date).trim())) {
@@ -1038,6 +1071,7 @@ router.get('/waiting-list', async (req, res) => {
     const list = rows.map((r) => {
       const fallbackDate = r.created_at ? String(r.created_at).split(' ')[0].split('T')[0] : ''
       const dateVal = r.QueueDate || fallbackDate
+      const feeVal = Number(r.ConsultancyFee || 0)
       return {
         id: String(r.ID),
         name: r.Name || '',
@@ -1049,6 +1083,8 @@ router.get('/waiting-list', async (req, res) => {
         phone: r.PhoneNo || '',
         phoneNo: r.PhoneNo || '',
         mobile: r.PhoneNo || '',
+        consultancyFee: feeVal,
+        fee: feeVal,
         timeSlot: r.TimeSlot || '',
         consultancyType: r.ConsultancyType || 'Conference',
         date: dateVal,
@@ -1073,16 +1109,18 @@ router.post('/waiting-list/:id/recall', (req, res) => {
 
 router.post('/waiting-list', async (req, res) => {
   try {
-    const { name, clientName, status, address, phoneNo, mobile, timeSlot, consultancyType, date, queueDate } = req.body
+    await ensureWaitingListFeeColumn()
+    const { name, clientName, status, address, phoneNo, mobile, phone, consultancyFee, fee, amount, timeSlot, consultancyType, date, queueDate } = req.body
     const nameVal = (name || clientName || '').trim()
-    const phoneVal = phoneNo || mobile || ''
+    const phoneVal = phoneNo || mobile || phone || ''
     const dateVal = queueDate || date || new Date().toISOString().split('T')[0]
     const typeVal = consultancyType || 'Conference'
     const statusVal = status === 'In Consultation' ? 1 : status === 'Completed' ? 2 : 0
+    const feeVal = Number(consultancyFee ?? fee ?? amount ?? 0) || 0
 
     const result = await query(
-      'INSERT INTO waitinglist (Name, Status, Address, PhoneNo, TimeSlot, ConsultancyType, QueueDate) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [nameVal, statusVal, address || '', phoneVal, timeSlot || '', typeVal, dateVal]
+      'INSERT INTO waitinglist (Name, Status, Address, PhoneNo, TimeSlot, ConsultancyType, QueueDate, ConsultancyFee) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [nameVal, statusVal, address || '', phoneVal, timeSlot || '', typeVal, dateVal, feeVal]
     )
 
     res.status(201).json({
@@ -1092,8 +1130,11 @@ router.post('/waiting-list', async (req, res) => {
       status: statusVal === 1 ? 'In Consultation' : statusVal === 2 ? 'Completed' : 'Waiting',
       statusCode: statusVal,
       address: address || '',
+      phone: phoneVal,
       phoneNo: phoneVal,
       mobile: phoneVal,
+      consultancyFee: feeVal,
+      fee: feeVal,
       timeSlot: timeSlot || '',
       consultancyType: typeVal,
       date: dateVal,
@@ -1107,6 +1148,7 @@ router.post('/waiting-list', async (req, res) => {
 
 router.put('/waiting-list/:id', async (req, res) => {
   try {
+    await ensureWaitingListFeeColumn()
     const { id } = req.params
     const {
       name,
@@ -1115,6 +1157,10 @@ router.put('/waiting-list/:id', async (req, res) => {
       address,
       phoneNo,
       mobile,
+      phone,
+      consultancyFee,
+      fee,
+      amount,
       timeSlot,
       consultancyType,
       date,
@@ -1149,10 +1195,16 @@ router.put('/waiting-list/:id', async (req, res) => {
       params.push(address || '')
     }
 
-    const phoneVal = phoneNo !== undefined ? phoneNo : mobile
+    const phoneVal = phoneNo !== undefined ? phoneNo : (mobile !== undefined ? mobile : phone)
     if (phoneVal !== undefined) {
       updates.push('PhoneNo = ?')
       params.push(phoneVal || '')
+    }
+
+    const rawFee = consultancyFee !== undefined ? consultancyFee : (fee !== undefined ? fee : amount)
+    if (rawFee !== undefined) {
+      updates.push('ConsultancyFee = ?')
+      params.push(Number(rawFee) || 0)
     }
 
     if (timeSlot !== undefined) {
@@ -1671,6 +1723,7 @@ router.delete('/documents/:id', async (req, res) => {
 router.get('/sync', async (req, res) => {
   try {
     await ensureClientExtraTable()
+    await ensureWaitingListFeeColumn()
     const [clientsRaw, casesRaw, remindersRaw, billsRaw, paymentsRaw, headsRaw, expensesRaw, waitingRaw, announcementsRaw] = await Promise.all([
       query(`
         SELECT c.*, ex.OtherPhonesJson, ex.OtherRefsJson
@@ -1825,20 +1878,27 @@ router.get('/sync', async (req, res) => {
       details: r.Details || '',
     }))
 
-    const waitingList = waitingRaw.map((r) => ({
-      id: String(r.ID),
-      name: r.Name || '',
-      clientName: r.Name || '',
-      status: r.Status === 1 ? 'In Consultation' : r.Status === 2 ? 'Completed' : 'Waiting',
-      statusCode: r.Status,
-      address: r.Address || '',
-      phoneNo: r.PhoneNo || '',
-      mobile: r.PhoneNo || '',
-      timeSlot: r.TimeSlot || '',
-      consultancyType: r.ConsultancyType || 'Conference',
-      date: r.QueueDate || '',
-      queueDate: r.QueueDate || '',
-    }))
+    const waitingList = waitingRaw.map((r) => {
+      const feeVal = Number(r.ConsultancyFee || 0)
+      return {
+        id: String(r.ID),
+        name: r.Name || '',
+        clientName: r.Name || '',
+        status: r.Status === 1 ? 'In Consultation' : r.Status === 2 ? 'Completed' : 'Waiting',
+        statusCode: r.Status,
+        address: r.Address || '',
+        purpose: r.Address || '',
+        phone: r.PhoneNo || '',
+        phoneNo: r.PhoneNo || '',
+        mobile: r.PhoneNo || '',
+        consultancyFee: feeVal,
+        fee: feeVal,
+        timeSlot: r.TimeSlot || '',
+        consultancyType: r.ConsultancyType || 'Conference',
+        date: r.QueueDate || '',
+        queueDate: r.QueueDate || '',
+      }
+    })
 
     const announcements = announcementsRaw.map((r) => ({
       id: String(r.ID),
